@@ -1,888 +1,860 @@
+// =========================================================
+//  OAI Compatible Model Provider  –  LOOP-FIXED VERSION
+//  - suppresses ALL tool calls for the rest of the request
+//    as soon as thinking contains <|tool_call_begin|>
+// =========================================================
+
 import * as vscode from "vscode";
 import {
-	CancellationToken,
-	LanguageModelChatInformation,
-	LanguageModelChatProvider,
-	LanguageModelChatRequestMessage,
-	ProvideLanguageModelChatResponseOptions,
-	LanguageModelResponsePart2,
-	Progress,
+    CancellationToken,
+    LanguageModelChatInformation,
+    LanguageModelChatProvider,
+    LanguageModelChatRequestMessage,
+    ProvideLanguageModelChatResponseOptions,
+    LanguageModelResponsePart2,
+    Progress,
 } from "vscode";
 
 import type {
-	HFModelItem,
-	ReasoningDetail,
-	ReasoningSummaryDetail,
-	ReasoningTextDetail,
-	ReasoningConfig,
+    HFModelItem,
+    ReasoningDetail,
+    ReasoningSummaryDetail,
+    ReasoningTextDetail,
+    ReasoningConfig,
 } from "./types";
 
 import {
-	convertTools,
-	convertMessages,
-	tryParseJSONObject,
-	validateRequest,
-	parseModelId,
-	createRetryConfig,
-	executeWithRetry,
+    convertTools,
+    convertMessages,
+    tryParseJSONObject,
+    validateRequest,
+    parseModelId,
+    createRetryConfig,
+    executeWithRetry,
 } from "./utils";
 
 import { prepareLanguageModelChatInformation } from "./provideModel";
 import { prepareTokenCount } from "./provideToken";
+import * as path from "path";
 
 const MAX_TOOLS_PER_REQUEST = 128;
 
-/**
- * VS Code Chat provider backed by Hugging Face Inference Providers.
- */
 export class HuggingFaceChatModelProvider implements LanguageModelChatProvider {
-	/** Buffer for assembling streamed tool calls by index. */
-	private _toolCallBuffers: Map<number, { id?: string; name?: string; args: string }> = new Map<
-		number,
-		{ id?: string; name?: string; args: string }
-	>();
+    /* ------------------------------------------------------------------ */
+    /*  STATE                                                             */
+    /* ------------------------------------------------------------------ */
+    private _toolCallBuffers = new Map<number, { id?: string; name?: string; args: string }>();
+    private _completedToolCallIndices = new Set<number>();
+    private _hasEmittedAssistantText = false;
+    private _emittedBeginToolCallsHint = false;
+    private _textToolActive: undefined | { name?: string; index?: number; argBuffer: string; emitted?: boolean };
+    private _emittedTextToolCallKeys = new Set<string>();
+    private _emittedTextToolCallIds = new Set<string>();
+	private _toolTokenThinkingEmitted = false;
 
-	/** Indices for which a tool call has been fully emitted. */
-	private _completedToolCallIndices = new Set<number>();
+    // XML / thinking state
+    private _xmlThinkActive = false;
+    private _xmlThinkDetectionAttempted = false;
+    private _currentThinkingId: string | null = null;
 
-	/** Track if we emitted any assistant text before seeing tool calls (SSE-like begin-tool-calls hint). */
-	private _hasEmittedAssistantText = false;
+    // Kimi-K2 buffering
+    private _kimiThinkingBuffer = "";
+    private _kimiThinkingBufferSent = false;
+	private _emptyDeltaCount = 0;
+	private readonly MAX_EMPTY_DELTA = 10;
 
-	/** Track if we emitted the begin-tool-calls whitespace flush. */
-	private _emittedBeginToolCallsHint = false;
+    // Loop-prevention flag – NEW
+    private _suppressToolCallsForRequest = false;
 
-	private _textToolActive:
-		| undefined
-		| {
-				name?: string;
-				index?: number;
-				argBuffer: string;
-				emitted?: boolean;
-		  };
-	private _emittedTextToolCallKeys = new Set<string>();
-	private _emittedTextToolCallIds = new Set<string>();
+    private _promotedToolCallsFromThink = false;
+    private _recentContentBuffer = "";
+    private _isInThinkingContext = false;
+    private _currentModel: LanguageModelChatInformation | undefined;
+    private _mainResponseText = "";
+    private _lastRequestTime: number | null = null;
 
-	// XML think block parsing state
-	private _xmlThinkActive = false;
-	private _xmlThinkDetectionAttempted = false;
-
-	// Thinking content state management
-	private _currentThinkingId: string | null = null;
-
-	/** Track last request completion time for delay calculation. */
-	private _lastRequestTime: number | null = null;
-
-	/**
-	 * Create a provider using the given secret storage for the API key.
-	 * @param secrets VS Code secret storage.
-	 */
-	constructor(
-		private readonly secrets: vscode.SecretStorage,
-		private readonly userAgent: string
-	) {}
-
-	/**
-	 * Get the list of available language models contributed by this provider
-	 * @param options Options which specify the calling context of this function
-	 * @param token A cancellation token which signals if the user cancelled the request or not
-	 * @returns A promise that resolves to the list of available language models
-	 */
-	async provideLanguageModelChatInformation(
-		options: { silent: boolean },
-		_token: CancellationToken
-	): Promise<LanguageModelChatInformation[]> {
-		return prepareLanguageModelChatInformation(
-			{ silent: options.silent ?? false },
-			_token,
-			this.secrets,
-			this.userAgent
-		);
-	}
-
-	/**
-	 * Returns the number of tokens for a given text using the model specific tokenizer logic
-	 * @param model The language model to use
-	 * @param text The text to count tokens for
-	 * @param token A cancellation token for the request
-	 * @returns A promise that resolves to the number of tokens
-	 */
-	async provideTokenCount(
-		model: LanguageModelChatInformation,
-		text: string | LanguageModelChatRequestMessage,
-		_token: CancellationToken
-	): Promise<number> {
-		return prepareTokenCount(model, text, _token);
-	}
-
-	/**
-	 * Returns the response for a chat request, passing the results to the progress callback.
-	 * The {@linkcode LanguageModelChatProvider} must emit the response parts to the progress callback as they are received from the language model.
-	 * @param model The language model to use
-	 * @param messages The messages to include in the request
-	 * @param options Options for the request
-	 * @param progress The progress to emit the streamed response chunks to
-	 * @param token A cancellation token for the request
-	 * @returns A promise that resolves when the response is complete. Results are actually passed to the progress callback.
-	 */
-	async provideLanguageModelChatResponse(
-		model: LanguageModelChatInformation,
-		messages: readonly LanguageModelChatRequestMessage[],
-		options: ProvideLanguageModelChatResponseOptions,
-		progress: Progress<LanguageModelResponsePart2>,
-		token: CancellationToken
-	): Promise<void> {
-		this._toolCallBuffers.clear();
-		this._completedToolCallIndices.clear();
-		this._hasEmittedAssistantText = false;
-		this._emittedBeginToolCallsHint = false;
-		this._textToolActive = undefined;
-		this._emittedTextToolCallKeys.clear();
-		this._emittedTextToolCallIds.clear();
-		this._xmlThinkActive = false;
-		this._xmlThinkDetectionAttempted = false;
-		// Initialize thinking state for this request
-		this._currentThinkingId = null;
-
-		// Apply delay between consecutive requests
-		const config = vscode.workspace.getConfiguration();
-		const delayMs = config.get<number>("oaicopilot.delay", 0);
-
-		if (delayMs > 0 && this._lastRequestTime !== null) {
-			const elapsed = Date.now() - this._lastRequestTime;
-			if (elapsed < delayMs) {
-				const remainingDelay = delayMs - elapsed;
-				await new Promise<void>((resolve) => {
-					const timeout = setTimeout(() => {
-						clearTimeout(timeout);
-						resolve();
-					}, remainingDelay);
-				});
-			}
-		}
-
-		let requestBody: Record<string, unknown> | undefined;
-		const trackingProgress: Progress<LanguageModelResponsePart2> = {
-			report: (part) => {
-				try {
-					progress.report(part);
-				} catch (e) {
-					console.error("[OAI Compatible Model Provider] Progress.report failed", {
-						modelId: model.id,
-						error: e instanceof Error ? { name: e.name, message: e.message } : String(e),
-					});
-				}
-			},
-		};
-		try {
-			if (options.tools && options.tools.length > MAX_TOOLS_PER_REQUEST) {
-				throw new Error(`Cannot have more than ${MAX_TOOLS_PER_REQUEST} tools per request.`);
-			}
-
-			const openaiMessages = convertMessages(messages);
-			validateRequest(messages);
-
-			// get model config from user settings
-			const config = vscode.workspace.getConfiguration();
-			const userModels = config.get<HFModelItem[]>("oaicopilot.models", []);
-
-			// 解析模型ID以处理配置ID
-			const parsedModelId = parseModelId(model.id);
-
-			// 查找匹配的用户模型配置
-			// 优先匹配同时具有相同基础ID和配置ID的模型
-			// 如果没有配置ID，则匹配基础ID相同的模型
-			let um: HFModelItem | undefined = userModels.find(
-				(um) =>
-					um.id === parsedModelId.baseId &&
-					((parsedModelId.configId && um.configId === parsedModelId.configId) ||
-						(!parsedModelId.configId && !um.configId))
-			);
-
-			// 如果仍然没有找到模型，尝试查找任何匹配基础ID的模型（最宽松的匹配，用于向后兼容）
-			if (!um) {
-				um = userModels.find((um) => um.id === parsedModelId.baseId);
-			}
-
-			// Get API key for the model's provider
-			const provider = um?.owned_by;
-			const useGenericKey = !um?.baseUrl;
-			const modelApiKey = await this.ensureApiKey(useGenericKey, provider);
-			if (!modelApiKey) {
-				throw new Error("OAI Compatible API key not found");
-			}
-
-			// requestBody
-			requestBody = {
-				model: parsedModelId.baseId,
-				messages: openaiMessages,
-				stream: true,
-				stream_options: { include_usage: true },
-			};
-			requestBody = this.prepareRequestBody(requestBody, um, options);
-
-			// debug log
-			// console.log("[OAI Compatible Model Provider] RequestBody:", JSON.stringify(requestBody));
-
-			// send chat request
-			const BASE_URL = um?.baseUrl || config.get<string>("oaicopilot.baseUrl", "");
-			if (!BASE_URL || !BASE_URL.startsWith("http")) {
-				throw new Error(`Invalid base URL configuration.`);
-			}
-
-			// get retry config
-			const retryConfig = createRetryConfig();
-
-			// prepare headers with custom headers if specified
-			const defaultHeaders: Record<string, string> = {
-				Authorization: `Bearer ${modelApiKey}`,
-				"Content-Type": "application/json",
-				"User-Agent": this.userAgent,
-			};
-
-			// merge custom headers if specified in model config
-			const requestHeaders = um?.headers ? { ...defaultHeaders, ...um.headers } : defaultHeaders;
-
-			// send chat request with retry
-			const response = await executeWithRetry(
-				async () => {
-					const res = await fetch(`${BASE_URL}/chat/completions`, {
-						method: "POST",
-						headers: requestHeaders,
-						body: JSON.stringify(requestBody),
-					});
-
-					if (!res.ok) {
-						const errorText = await res.text();
-						console.error("[OAI Compatible Model Provider] OAI Compatible API error response", errorText);
-						throw new Error(
-							`OAI Compatible API error: [${res.status}] ${res.statusText}${errorText ? `\n${errorText}` : ""}`
-						);
-					}
-
-					return res;
-				},
-				retryConfig,
-				token
-			);
-
-			if (!response.body) {
-				throw new Error("No response body from OAI Compatible API");
-			}
-			await this.processStreamingResponse(response.body, trackingProgress, token);
-		} catch (err) {
-			console.error("[OAI Compatible Model Provider] Chat request failed", {
-				modelId: model.id,
-				messageCount: messages.length,
-				error: err instanceof Error ? { name: err.name, message: err.message } : String(err),
-			});
-			throw err;
-		} finally {
-			// Update last request time after successful completion
-			this._lastRequestTime = Date.now();
-		}
-	}
+    constructor(
+        private readonly secrets: vscode.SecretStorage,
+        private readonly userAgent: string,
+        private readonly extensionPath: string
+    ) {}
 
 	private prepareRequestBody(
-		rb: Record<string, unknown>,
-		um: HFModelItem | undefined,
-		options: ProvideLanguageModelChatResponseOptions
-	) {
-		// temperature
-		const oTemperature = options.modelOptions?.temperature ?? 0;
-		const temperature = um?.temperature ?? oTemperature;
-		rb.temperature = temperature;
+    rb: Record<string, unknown>,
+    um: HFModelItem | undefined,
+    options: ProvideLanguageModelChatResponseOptions
+): Record<string, unknown> {
+    // temperature
+    const oTemperature = options.modelOptions?.temperature ?? 0;
+    const temperature = um?.temperature ?? oTemperature;
+    rb.temperature = temperature;
 
-		// top_p
-		const oTopP = options.modelOptions?.top_p ?? 1;
-		const topP = um?.top_p ?? oTopP;
-		rb.top_p = topP;
+    // top_p
+    const oTopP = options.modelOptions?.top_p ?? 1;
+    const topP = um?.top_p ?? oTopP;
+    rb.top_p = topP;
 
-		// If user model config explicitly sets sampling params to null, remove them so provider defaults apply
-		if (um && um.temperature === null) {
-			delete rb.temperature;
-		}
-		if (um && um.top_p === null) {
-			delete rb.top_p;
-		}
+    // If user model config explicitly sets sampling params to null, remove them so provider defaults apply
+    if (um && um.temperature === null) delete rb.temperature;
+    if (um && um.top_p === null) delete rb.top_p;
 
-		// max_tokens
-		if (um?.max_tokens !== undefined) {
-			rb.max_tokens = um.max_tokens;
-		}
+    // max_tokens
+    if (um?.max_tokens !== undefined) rb.max_tokens = um.max_tokens;
+    if (um?.max_completion_tokens !== undefined) rb.max_completion_tokens = um.max_completion_tokens;
 
-		// max_completion_tokens (OpenAI new standard parameter)
-		if (um?.max_completion_tokens !== undefined) {
-			rb.max_completion_tokens = um.max_completion_tokens;
-		}
+    // OpenAI reasoning configuration
+    if (um?.reasoning_effort !== undefined) rb.reasoning_effort = um.reasoning_effort;
 
-		// OpenAI reasoning configuration
-		if (um?.reasoning_effort !== undefined) {
-			rb.reasoning_effort = um.reasoning_effort;
-		}
+    // enable_thinking (non-OpenRouter only)
+    if (um?.enable_thinking !== undefined) {
+        rb.enable_thinking = um.enable_thinking;
+        if (um?.thinking_budget !== undefined) rb.thinking_budget = um.thinking_budget;
+    }
 
-		// enable_thinking (non-OpenRouter only)
-		const enableThinking = um?.enable_thinking;
-		if (enableThinking !== undefined) {
-			rb.enable_thinking = enableThinking;
+    // thinking (Zai provider)
+    if (um?.thinking?.type !== undefined) rb.thinking = { type: um.thinking.type };
 
-			if (um?.thinking_budget !== undefined) {
-				rb.thinking_budget = um.thinking_budget;
-			}
-		}
+    // OpenRouter reasoning configuration
+    if (um?.reasoning !== undefined) {
+        const reasoningConfig = um.reasoning as ReasoningConfig;
+        if (reasoningConfig.enabled !== false) {
+            const reasoningObj: Record<string, unknown> = {};
+            const effort = reasoningConfig.effort;
+            const maxTokens = reasoningConfig.max_tokens || 2000;
+            if (effort && effort !== "auto") reasoningObj.effort = effort;
+            else reasoningObj.max_tokens = maxTokens;
+            if (reasoningConfig.exclude !== undefined) reasoningObj.exclude = reasoningConfig.exclude;
+            rb.reasoning = reasoningObj;
+        }
+    }
 
-		// thinking (Zai provider)
-		if (um?.thinking?.type !== undefined) {
-			rb.thinking = {
-				type: um.thinking.type,
-			};
-		}
+    // stop
+    if (options.modelOptions) {
+        const mo = options.modelOptions as Record<string, unknown>;
+        if (typeof mo.stop === "string" || Array.isArray(mo.stop)) rb.stop = mo.stop;
+    }
 
-		// OpenRouter reasoning configuration
-		if (um?.reasoning !== undefined) {
-			const reasoningConfig: ReasoningConfig = um.reasoning as ReasoningConfig;
-			if (reasoningConfig.enabled !== false) {
-				const reasoningObj: Record<string, unknown> = {};
-				const effort = reasoningConfig.effort;
-				const maxTokensReasoning = reasoningConfig.max_tokens || 2000; // Default 2000 as per docs
-				if (effort && effort !== "auto") {
-					reasoningObj.effort = effort;
-				} else {
-					// If auto or unspecified, use max_tokens (Anthropic-style fallback)
-					reasoningObj.max_tokens = maxTokensReasoning;
-				}
-				if (reasoningConfig.exclude !== undefined) {
-					reasoningObj.exclude = reasoningConfig.exclude;
-				}
-				rb.reasoning = reasoningObj;
-			}
-		}
+    // tools
+    const toolConfig = convertTools(options);
+    if (toolConfig.tools) rb.tools = toolConfig.tools;
+    if (toolConfig.tool_choice) rb.tool_choice = toolConfig.tool_choice;
 
-		// stop
-		if (options.modelOptions) {
-			const mo = options.modelOptions as Record<string, unknown>;
-			if (typeof mo.stop === "string" || Array.isArray(mo.stop)) {
-				rb.stop = mo.stop;
-			}
-		}
+    // user-defined extra parameters
+    if (um?.top_k !== undefined) rb.top_k = um.top_k;
+    if (um?.min_p !== undefined) rb.min_p = um.min_p;
+    if (um?.frequency_penalty !== undefined) rb.frequency_penalty = um.frequency_penalty;
+    if (um?.presence_penalty !== undefined) rb.presence_penalty = um.presence_penalty;
+    if (um?.repetition_penalty !== undefined) rb.repetition_penalty = um.repetition_penalty;
 
-		// tools
-		const toolConfig = convertTools(options);
-		if (toolConfig.tools) {
-			rb.tools = toolConfig.tools;
-		}
-		if (toolConfig.tool_choice) {
-			rb.tool_choice = toolConfig.tool_choice;
-		}
+    if (um?.extra && typeof um.extra === "object") {
+        for (const [k, v] of Object.entries(um.extra)) if (v !== undefined) rb[k] = v;
+    }
 
-		// Configure user-defined additional parameters
-		if (um?.top_k !== undefined) {
-			rb.top_k = um.top_k;
-		}
-		if (um?.min_p !== undefined) {
-			rb.min_p = um.min_p;
-		}
-		if (um?.frequency_penalty !== undefined) {
-			rb.frequency_penalty = um.frequency_penalty;
-		}
-		if (um?.presence_penalty !== undefined) {
-			rb.presence_penalty = um.presence_penalty;
-		}
-		if (um?.repetition_penalty !== undefined) {
-			rb.repetition_penalty = um.repetition_penalty;
-		}
+    return rb;
+}
 
-		// Process extra configuration parameters
-		if (um?.extra && typeof um.extra === "object") {
-			// Add all extra parameters directly to the request body
-			for (const [key, value] of Object.entries(um.extra)) {
-				if (value !== undefined) {
-					rb[key] = value;
-				}
-			}
-		}
+private emitTextToolCallIfValid(
+    progress: Progress<LanguageModelResponsePart2>,
+    call: { name?: string; index?: number; argBuffer: string; emitted?: boolean },
+    argText: string
+): boolean {
+    const name = call.name ?? "unknown_tool";
+    const parsed = tryParseJSONObject(argText);
+    if (!parsed.ok) return false;
 
-		return rb;
-	}
+    const canonical = JSON.stringify(parsed.value);
+    const key = `${name}:${canonical}`;
 
-	/**
-	 * Ensure an API key exists in SecretStorage, optionally prompting the user when not silent.
-	 * @param useGenericKey If true, use generic API key.
-	 * @param provider Optional provider name to get provider-specific API key.
-	 */
-	private async ensureApiKey(useGenericKey: boolean, provider?: string): Promise<string | undefined> {
-		// Try to get provider-specific API key first
-		let apiKey: string | undefined;
-		if (provider && provider.trim() !== "") {
-			const normalizedProvider = provider.toLowerCase();
-			const providerKey = `oaicopilot.apiKey.${normalizedProvider}`;
-			apiKey = await this.secrets.get(providerKey);
+    // identity-based dedupe when index is present
+    if (typeof call.index === "number") {
+        const idKey = `${name}:${call.index}`;
+        if (this._emittedTextToolCallIds.has(idKey)) return false;
+        this._emittedTextToolCallIds.add(idKey);
+    } else if (this._emittedTextToolCallKeys.has(key)) {
+        return false;
+    }
+    this._emittedTextToolCallKeys.add(key);
 
-			if (!apiKey && !useGenericKey) {
-				const entered = await vscode.window.showInputBox({
-					title: `OAI Compatible API Key for ${normalizedProvider}`,
-					prompt: `Enter your OAI Compatible API key for ${normalizedProvider}`,
-					ignoreFocusOut: true,
-					password: true,
-				});
-				if (entered && entered.trim()) {
-					apiKey = entered.trim();
-					await this.secrets.store(providerKey, apiKey);
-				}
-			}
-		}
+    const id = `tct_${Math.random().toString(36).slice(2, 10)}`;
+    progress.report(new vscode.LanguageModelToolCallPart(id, name, parsed.value));
+    return true;
+}
 
-		// Fall back to generic API key
-		if (!apiKey) {
-			apiKey = await this.secrets.get("oaicopilot.apiKey");
-		}
+private async flushActiveTextToolCall(progress: Progress<LanguageModelResponsePart2>): Promise<void> {
+    if (!this._textToolActive) return;
+    const parsed = tryParseJSONObject(this._textToolActive.argBuffer);
+    if (!parsed.ok) return;
+    this.emitTextToolCallIfValid(progress, this._textToolActive, this._textToolActive.argBuffer);
+    this._textToolActive = undefined;
+}
+    /* ------------------------------------------------------------------ */
+    /*  REQUEST ENTRY-POINT                                               */
+    /* ------------------------------------------------------------------ */
+    async provideLanguageModelChatResponse(
+        model: LanguageModelChatInformation,
+        messages: readonly LanguageModelChatRequestMessage[],
+        options: ProvideLanguageModelChatResponseOptions,
+        progress: Progress<LanguageModelResponsePart2>,
+        token: CancellationToken
+    ): Promise<void> {
+        // ----- reset ALL per-request state -----
+        this._toolCallBuffers.clear();
+        this._completedToolCallIndices.clear();
+        this._hasEmittedAssistantText = false;
+        this._emittedBeginToolCallsHint = false;
+        this._textToolActive = undefined;
+        this._emittedTextToolCallKeys.clear();
+        this._emittedTextToolCallIds.clear();
+        this._xmlThinkActive = false;
+        this._xmlThinkDetectionAttempted = false;
+        this._currentThinkingId = null;
+        this._promotedToolCallsFromThink = false;
+        this._recentContentBuffer = "";
+        this._isInThinkingContext = false;
+        this._currentModel = model;
+        this._mainResponseText = "";
+        this._kimiThinkingBuffer = "";
+        this._kimiThinkingBufferSent = false;
+		this._toolTokenThinkingEmitted = false;
+		this._emptyDeltaCount = 0;
 
-		if (!apiKey && useGenericKey) {
-			const entered = await vscode.window.showInputBox({
-				title: "OAI Compatible API Key",
-				prompt: "Enter your OAI Compatible API key",
-				ignoreFocusOut: true,
-				password: true,
-			});
-			if (entered && entered.trim()) {
-				apiKey = entered.trim();
-				await this.secrets.store("oaicopilot.apiKey", apiKey);
-			}
-		}
-		return apiKey;
-	}
+        this._suppressToolCallsForRequest = false; // ← NEW – allow tools at start
 
-	/**
-	 * Read and parse the HF Router streaming (SSE-like) response and report parts.
-	 * @param responseBody The readable stream body.
-	 * @param progress Progress reporter for streamed parts.
-	 * @param token Cancellation token.
-	 */
-	private async processStreamingResponse(
-		responseBody: ReadableStream<Uint8Array>,
-		progress: Progress<LanguageModelResponsePart2>,
-		token: CancellationToken
-	): Promise<void> {
-		const reader = responseBody.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
+        // ----- optional inter-request delay -----
+        const config = vscode.workspace.getConfiguration();
+        const delayMs = config.get<number>("oaicopilot.delay", 0);
+        if (delayMs > 0 && this._lastRequestTime !== null) {
+            const elapsed = Date.now() - this._lastRequestTime;
+            if (elapsed < delayMs) {
+                await new Promise<void>(r => setTimeout(r, delayMs - elapsed));
+            }
+        }
 
-		try {
-			while (!token.isCancellationRequested) {
-				const { done, value } = await reader.read();
-				if (done) {
-					break;
-				}
+        const trackingProgress: Progress<LanguageModelResponsePart2> = {
+            report: (part) => {
+                try { progress.report(part); }
+                catch (e) { console.error("[OAI Compatible Model Provider] Progress.report failed", e); }
+            },
+        };
 
-				buffer += decoder.decode(value, { stream: true });
-				const lines = buffer.split("\n");
-				buffer = lines.pop() || "";
+        try {
+            if (options.tools && options.tools.length > MAX_TOOLS_PER_REQUEST)
+                throw new Error(`Cannot have more than ${MAX_TOOLS_PER_REQUEST} tools per request.`);
 
-				for (const line of lines) {
-					if (!line.startsWith("data:")) {
-						continue;
-					}
-					const data = line.slice(5).trim();
-					if (data === "[DONE]") {
-						// Do not throw on [DONE]; any incomplete/empty buffers are ignored.
-						await this.flushToolCallBuffers(progress, /*throwOnInvalid*/ false);
-						// Flush any in-progress text-embedded tool call (silent if incomplete)
-						await this.flushActiveTextToolCall(progress);
-						continue;
-					}
+            // ----- kimi-K2 system prompt injection -----
+            let modifiedMessages = messages;
+            if (this.isKimiK2ThinkingModel(model)) {
+                const promptContent = await this.readKimiK2ThinkingPrompt();
+                if (promptContent) {
+                    const systemMessage: vscode.LanguageModelChatRequestMessage = {
+                        role: 0 as vscode.LanguageModelChatMessageRole,
+                        content: [new vscode.LanguageModelTextPart(promptContent)],
+						name: undefined,
+                    };
+                    modifiedMessages = [systemMessage, ...messages];
+                }
+            }
 
-					try {
-						const parsed = JSON.parse(data);
+			// ----- inject workspace-root reminder -----
+const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+console.log('[AI-DBG] wsRoot =', JSON.stringify(wsRoot));
+if (wsRoot) {
+    const rootMsg: vscode.LanguageModelChatRequestMessage = {
+        role: 0 as vscode.LanguageModelChatMessageRole, // ← cast
+        name: undefined,
+        content: [new vscode.LanguageModelTextPart(
+            `The workspace root is "${wsRoot}".\n` +
+            `Use relative paths from that root or full absolute paths. ` +
+            `Never use paths starting with ":\\".`
+        )],
+    };
+    modifiedMessages = [rootMsg, ...modifiedMessages];
+}
 
-						// debug log
-						// console.log("[OAI Compatible Model Provider] Chunk Data:", parsed);
+            const openaiMessages = convertMessages(modifiedMessages);
+            validateRequest(modifiedMessages);
 
-						await this.processDelta(parsed, progress);
-					} catch {
-						// Silently ignore malformed SSE lines temporarily
-					}
-				}
-			}
-		} finally {
-			reader.releaseLock();
-			// Clean up any leftover tool call state
-			this._toolCallBuffers.clear();
-			this._completedToolCallIndices.clear();
-			this._hasEmittedAssistantText = false;
-			this._emittedBeginToolCallsHint = false;
-			this._textToolActive = undefined;
-			this._emittedTextToolCallKeys.clear();
-			this._xmlThinkActive = false;
-			this._xmlThinkDetectionAttempted = false;
-			this._currentThinkingId = null;
-		}
-	}
+            const userModels = config.get<HFModelItem[]>("oaicopilot.models", []);
+            const parsedModelId = parseModelId(model.id);
+            let um = userModels.find(
+                u =>
+                    u.id === parsedModelId.baseId &&
+                    ((parsedModelId.configId && u.configId === parsedModelId.configId) ||
+                        (!parsedModelId.configId && !u.configId))
+            );
+            if (!um) um = userModels.find(u => u.id === parsedModelId.baseId);
 
-	/**
-	 * Generate a unique thinking ID based on request start time and random suffix
-	 */
-	private generateThinkingId(): string {
-		return `thinking_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-	}
+            const provider = um?.owned_by;
+            const useGenericKey = !um?.baseUrl;
+            const modelApiKey = await this.ensureApiKey(useGenericKey, provider);
+            if (!modelApiKey) throw new Error("OAI Compatible API key not found");
 
-	/**
-	 * Handle a single streamed delta chunk, emitting text and tool call parts.
-	 * @param delta Parsed SSE chunk from the Router.
-	 * @param progress Progress reporter for parts.
-	 */
-	private async processDelta(
-		delta: Record<string, unknown>,
-		progress: Progress<LanguageModelResponsePart2>
-	): Promise<boolean> {
-		let emitted = false;
-		const choice = (delta.choices as Record<string, unknown>[] | undefined)?.[0];
-		if (!choice) {
-			return false;
-		}
+            const requestBody = this.prepareRequestBody(
+                {
+                    model: parsedModelId.baseId,
+                    messages: openaiMessages,
+                    stream: true,
+                    stream_options: { include_usage: true },
+                },
+                um,
+                options
+            );
 
-		const deltaObj = choice.delta as Record<string, unknown> | undefined;
+            const BASE_URL = um?.baseUrl || config.get<string>("oaicopilot.baseUrl", "");
+            if (!BASE_URL?.startsWith("http")) throw new Error(`Invalid base URL configuration.`);
 
-		// Process thinking content first (before regular text content)
-		try {
-			let maybeThinking =
-				(choice as Record<string, unknown> | undefined)?.thinking ??
-				(deltaObj as Record<string, unknown> | undefined)?.thinking ??
-				(deltaObj as Record<string, unknown> | undefined)?.reasoning_content;
+            const retryConfig = createRetryConfig();
+            const defaultHeaders: Record<string, string> = {
+                Authorization: `Bearer ${modelApiKey}`,
+                "Content-Type": "application/json",
+                "User-Agent": this.userAgent,
+            };
+            const requestHeaders = um?.headers ? { ...defaultHeaders, ...um.headers } : defaultHeaders;
 
-			// OpenRouter/Claude reasoning_details array handling (new)
-			const maybeReasoningDetails =
-				(deltaObj as Record<string, unknown>)?.reasoning_details ??
-				(choice as Record<string, unknown>)?.reasoning_details;
-			if (maybeReasoningDetails && Array.isArray(maybeReasoningDetails) && maybeReasoningDetails.length > 0) {
-				// Prioritize details array over simple reasoning
-				const details: Array<ReasoningDetail> = maybeReasoningDetails as Array<ReasoningDetail>;
-				// Sort by index to preserve order (in case out-of-order chunks)
-				const sortedDetails = details.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+            const response = await executeWithRetry(
+                () =>
+                    fetch(`${BASE_URL}/chat/completions`, {
+                        method: "POST",
+                        headers: requestHeaders,
+                        body: JSON.stringify(requestBody),
+                    }).then(res => {
+                        if (!res.ok)
+                            return res.text().then(text =>
+                                Promise.reject(new Error(`OAI Compatible API error: [${res.status}] ${res.statusText}\n${text}`))
+                            );
+                        return res;
+                    }),
+                retryConfig,
+                token
+            );
 
-				for (const detail of sortedDetails) {
-					let extractedText = "";
-					if (detail.type === "reasoning.summary") {
-						extractedText = (detail as ReasoningSummaryDetail).summary;
-					} else if (detail.type === "reasoning.text") {
-						extractedText = (detail as ReasoningTextDetail).text;
-					} else if (detail.type === "reasoning.encrypted") {
-						extractedText = "[REDACTED]"; // As per docs
-					} else {
-						extractedText = JSON.stringify(detail); // Fallback for unknown
-					}
+            if (!response.body) throw new Error("No response body from OAI Compatible API");
+            await this.processStreamingResponse(response.body, trackingProgress, token);
+        } catch (err) {
+            console.error("[OAI Compatible Model Provider] Chat request failed", {
+                modelId: model.id,
+                messageCount: messages.length,
+                error: err instanceof Error ? { name: err.name, message: err.message } : String(err),
+            });
+            throw err;
+        } finally {
+            this._lastRequestTime = Date.now();
+        }
+    }
 
-					if (extractedText) {
-						// Generate thinking ID if not provided by the model
-						if (!this._currentThinkingId) {
-							this._currentThinkingId = this.generateThinkingId();
-						}
-						const metadata = { format: detail.format, type: detail.type, index: detail.index };
-						progress.report(new vscode.LanguageModelThinkingPart(extractedText, this._currentThinkingId, metadata));
-						emitted = true;
-					}
-				}
-				maybeThinking = null; // Skip simple thinking if details present
-			}
+    /* ------------------------------------------------------------------ */
+    /*  STREAMING  PROCESSOR                                              */
+    /* ------------------------------------------------------------------ */
+    private async processStreamingResponse(
+        responseBody: ReadableStream<Uint8Array>,
+        progress: Progress<LanguageModelResponsePart2>,
+        token: CancellationToken
+    ): Promise<void> {
+        const reader = responseBody.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
-			// Fallback to simple thinking if no details
-			if (maybeThinking !== undefined && maybeThinking !== null) {
-				let text = "";
-				let metadata: Record<string, unknown> | undefined;
-				if (maybeThinking && typeof maybeThinking === "object") {
-					const mt = maybeThinking as Record<string, unknown>;
-					text = typeof mt["text"] === "string" ? (mt["text"] as string) : JSON.stringify(mt);
-					metadata = mt["metadata"] ? (mt["metadata"] as Record<string, unknown>) : undefined;
-				} else if (typeof maybeThinking === "string") {
-					text = maybeThinking;
-				}
-				if (text) {
-					// Generate thinking ID if not provided by the model
-					if (!this._currentThinkingId) {
-						this._currentThinkingId = this.generateThinkingId();
-					}
-					progress.report(new vscode.LanguageModelThinkingPart(text, this._currentThinkingId, metadata));
-					emitted = true;
-				}
-			}
-		} catch (e) {
-			console.warn("[OAI Compatible Model Provider] Failed to process thinking/reasoning_details:", e);
-		}
+        try {
+            while (!token.isCancellationRequested) {
+                const { done, value } = await reader.read();
+                if (done) break;
 
-		if (deltaObj?.content) {
-			const content = String(deltaObj.content);
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split("\n");
+                buffer = lines.pop() || "";
 
-			// Process XML think blocks or text content (mutually exclusive)
-			const xmlRes = this.processXmlThinkBlocks(content, progress);
-			if (xmlRes.emittedAny) {
-				emitted = true;
-			} else {
-				// Check if content contains visible text (non-whitespace)
-				const hasVisibleContent = content.trim().length > 0;
+                for (const line of lines) {
+                    if (!line.startsWith("data:")) continue;
+                    const data = line.slice(5).trim();
+                    if (data === "[DONE]") {
+                        await this.flushToolCallBuffers(progress, false);
+                        await this.flushActiveTextToolCall(progress);
+                        await this.flushKimiK2ThinkingBuffer(progress);
+                        continue;
+                    }
+                    try {
+                        const parsed = JSON.parse(data);
+                        await this.processDelta(parsed, progress);
+                    } catch {
+                        /* ignore malformed SSE */
+                    }
+                }
+            }
+        } finally {
+            reader.releaseLock();
 
-				// If we have visible content and there's an active thinking sequence, end it first
-				if (hasVisibleContent && this._currentThinkingId) {
-					try {
-						// End the current thinking sequence with empty content and same ID
-						progress.report(new vscode.LanguageModelThinkingPart("", this._currentThinkingId));
-					} catch (e) {
-						console.warn("[OAI Compatible Model Provider] Failed to end thinking sequence:", e);
-					} finally {
-						this._currentThinkingId = null;
-					}
-				}
+            if (this._promotedToolCallsFromThink && this._toolCallBuffers.size) {
+                await this.flushToolCallBuffers(progress, true);
+                progress.report({} as any);
+                progress.report(new vscode.LanguageModelToolCallPart("__think_promotion__", "__think_promotion__", {}));
+            }
+            await this.flushKimiK2ThinkingBuffer(progress);
 
-				// Only process text content if no XML think blocks were emitted
-				const res = this.processTextContent(content, progress);
-				if (res.emittedText) {
-					this._hasEmittedAssistantText = true;
-				}
-				if (res.emittedAny) {
-					emitted = true;
-				}
-			}
-		}
+            console.log("[OAI Compatible Model Provider] COMPLETE RESPONSE BODY:", {
+                length: this._mainResponseText.length,
+                text: this._mainResponseText.slice(0, 500) + (this._mainResponseText.length > 500 ? "..." : ""),
+            });
 
-		if (deltaObj?.tool_calls) {
-			const toolCalls = deltaObj.tool_calls as Array<Record<string, unknown>>;
+            // ----- reset ALL per-request state -----
+            this._toolCallBuffers.clear();
+            this._completedToolCallIndices.clear();
+            this._hasEmittedAssistantText = false;
+            this._emittedBeginToolCallsHint = false;
+            this._textToolActive = undefined;
+            this._emittedTextToolCallKeys.clear();
+            this._emittedTextToolCallIds.clear();
+            this._xmlThinkActive = false;
+            this._xmlThinkDetectionAttempted = false;
+            this._currentThinkingId = null;
+            this._promotedToolCallsFromThink = false;
+            this._mainResponseText = "";
+            this._kimiThinkingBuffer = "";
+            this._kimiThinkingBufferSent = false;
+            this._suppressToolCallsForRequest = false; // ← NEW – reset flag
+        }
+    }
 
-			// SSEProcessor-like: if first tool call appears after text, emit a whitespace
-			// to ensure any UI buffers/linkifiers are flushed without adding visible noise.
-			if (!this._emittedBeginToolCallsHint && this._hasEmittedAssistantText && toolCalls.length > 0) {
-				progress.report(new vscode.LanguageModelTextPart(" "));
-				this._emittedBeginToolCallsHint = true;
-			}
+    /* ------------------------------------------------------------------ */
+/*  DELTA  HANDLER  –  FULLY  INSTRUMENTED                            */
+/* ------------------------------------------------------------------ */
 
-			for (const tc of toolCalls) {
-				const idx = (tc.index as number) ?? 0;
-				// Ignore any further deltas for an index we've already completed
-				if (this._completedToolCallIndices.has(idx)) {
-					continue;
-				}
-				const buf = this._toolCallBuffers.get(idx) ?? { args: "" };
-				if (tc.id && typeof tc.id === "string") {
-					buf.id = tc.id as string;
-				}
-				const func = tc.function as Record<string, unknown> | undefined;
-				if (func?.name && typeof func.name === "string") {
-					buf.name = func.name as string;
-				}
-				if (typeof func?.arguments === "string") {
-					buf.args += func.arguments as string;
-				}
-				this._toolCallBuffers.set(idx, buf);
+private stripToolTokens(str: string): string {
+    return str
+        .replace(/<\|tool_call_begin\|>/gi, "")
+        .replace(/<\|tool_call_end\|>/gi, "")
+        .replace(/<\|tool_calls_section_begin\|>/gi, "")
+        .replace(/<\|tool_calls_section_end\|>/gi, "");
+}
 
-				// Emit immediately once arguments become valid JSON to avoid perceived hanging
-				await this.tryEmitBufferedToolCall(idx, progress);
-			}
-		}
+private async processDelta(
+    delta: Record<string, unknown>,
+    progress: Progress<LanguageModelResponsePart2>
+): Promise<boolean> {
+    let emitted = false;
+    const choice = (delta.choices as Record<string, unknown>[] | undefined)?.[0];
+    if (!choice) return false;
+    const deltaObj = choice.delta as Record<string, unknown> | undefined;
 
-		const finish = (choice.finish_reason as string | undefined) ?? undefined;
-		if (finish === "tool_calls" || finish === "stop") {
-			// On both 'tool_calls' and 'stop', emit any buffered calls and throw on invalid JSON
-			await this.flushToolCallBuffers(progress, /*throwOnInvalid*/ true);
-		}
-		return emitted;
-	}
+    /* ----------  1.  REASONING / THINKING  ------------------------ */
+    let suppressToolCalls = false;
+    let maybeThinking: any;
 
-	/**
-	 * Process streamed text content for inline tool-call control tokens and emit text/tool calls.
-	 * Returns which parts were emitted for logging/flow control.
-	 */
-	private processTextContent(
-		input: string,
-		progress: Progress<LanguageModelResponsePart2>
-	): { emittedText: boolean; emittedAny: boolean } {
-		let emittedText = false;
-		let emittedAny = false;
+    try {
+        maybeThinking =
+            (choice as any)?.thinking ??
+            (deltaObj as any)?.thinking ??
+            (deltaObj as any)?.reasoning_content;
 
-		// Emit any visible text
-		const textToEmit = input;
-		if (textToEmit && textToEmit.length > 0) {
-			progress.report(new vscode.LanguageModelTextPart(textToEmit));
-			emittedText = true;
-			emittedAny = true;
-		}
+/* ----  TOOL-TOKEN GUARD  ---- */
+if (typeof maybeThinking === "string") {
+    maybeThinking = this.stripToolTokens(maybeThinking); // 1. clean
 
-		return { emittedText, emittedAny };
-	}
+    if (maybeThinking.includes("<|tool_call_begin|>")) { // 2. now safe to check
+        if (!this._toolTokenThinkingEmitted) {
+            if (!this._currentThinkingId) this._currentThinkingId = this.generateThinkingId();
+            progress.report(new vscode.LanguageModelThinkingPart(maybeThinking, this._currentThinkingId));
+            this._toolTokenThinkingEmitted = true;
+            console.log(`[AI-DBG] 🧠 THINKING (1st tool token) – suppressing tools for rest of request`);
+        }
+        suppressToolCalls = true;
+        this._suppressToolCallsForRequest = true;
+        return true;
+    }
+}
 
-	private emitTextToolCallIfValid(
-		progress: Progress<LanguageModelResponsePart2>,
-		call: { name?: string; index?: number; argBuffer: string; emitted?: boolean },
-		argText: string
-	): boolean {
-		const name = call.name ?? "unknown_tool";
-		const parsed = tryParseJSONObject(argText);
-		if (!parsed.ok) {
-			return false;
-		}
-		const canonical = JSON.stringify(parsed.value);
-		const key = `${name}:${canonical}`;
-		// identity-based dedupe when index is present
-		if (typeof call.index === "number") {
-			const idKey = `${name}:${call.index}`;
-			if (this._emittedTextToolCallIds.has(idKey)) {
-				return false;
-			}
-			// Mark identity as emitted
-			this._emittedTextToolCallIds.add(idKey);
-		} else if (this._emittedTextToolCallKeys.has(key)) {
-			return false;
-		}
-		this._emittedTextToolCallKeys.add(key);
-		const id = `tct_${Math.random().toString(36).slice(2, 10)}`;
-		progress.report(new vscode.LanguageModelToolCallPart(id, name, parsed.value));
-		return true;
-	}
+        /* ----  REASONING-DETAILS  ---- */
+        const maybeReasoningDetails = (deltaObj as any)?.reasoning_details ?? (choice as any)?.reasoning_details;
+        if (maybeReasoningDetails && Array.isArray(maybeReasoningDetails) && maybeReasoningDetails.length > 0) {
+            const sorted = maybeReasoningDetails.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+            for (const d of sorted) {
+                let text = "";
+                if (d.type === "reasoning.summary") text = d.summary;
+                else if (d.type === "reasoning.text") text = d.text;
+                else if (d.type === "reasoning.encrypted") text = "[REDACTED]";
+                else text = JSON.stringify(d);
+                if (text) {
+                    if (!this._currentThinkingId) this._currentThinkingId = this.generateThinkingId();
+                    progress.report(new vscode.LanguageModelThinkingPart(text, this._currentThinkingId, { format: d.format, type: d.type, index: d.index }));
+                    emitted = true;
+                }
+            }
+            maybeThinking = null;
+        }
 
-	private async flushActiveTextToolCall(progress: Progress<LanguageModelResponsePart2>): Promise<void> {
-		if (!this._textToolActive) {
-			return;
-		}
-		const argText = this._textToolActive.argBuffer;
-		const parsed = tryParseJSONObject(argText);
-		if (!parsed.ok) {
-			return;
-		}
-		// Emit (dedupe ensures we don't double-emit)
-		this.emitTextToolCallIfValid(progress, this._textToolActive, argText);
-		this._textToolActive = undefined;
-	}
+        /* ----  PLAIN THINKING  ---- */
+        if (maybeThinking !== undefined && maybeThinking !== null) {
+            let text = "";
+            let metadata: Record<string, unknown> | undefined;
+            if (maybeThinking && typeof maybeThinking === "object") {
+                const mt = maybeThinking as any;
+                text = typeof mt.text === "string" ? mt.text : JSON.stringify(mt);
+                metadata = mt.metadata;
+            } else if (typeof maybeThinking === "string") {
+                text = maybeThinking;
+            }
 
-	/**
-	 * Try to emit a buffered tool call when a valid name and JSON arguments are available.
-	 * @param index The tool call index from the stream.
-	 * @param progress Progress reporter for parts.
-	 */
-	private async tryEmitBufferedToolCall(index: number, progress: Progress<LanguageModelResponsePart2>): Promise<void> {
-		const buf = this._toolCallBuffers.get(index);
-		if (!buf) {
-			return;
-		}
-		if (!buf.name) {
-			return;
-		}
-		const canParse = tryParseJSONObject(buf.args);
-		if (!canParse.ok) {
-			return;
-		}
-		const id = buf.id ?? `call_${Math.random().toString(36).slice(2, 10)}`;
-		const parameters = canParse.value;
-		try {
-			const canonical = JSON.stringify(parameters);
-			this._emittedTextToolCallKeys.add(`${buf.name}:${canonical}`);
-		} catch {
-			/* ignore */
-		}
-		progress.report(new vscode.LanguageModelToolCallPart(id, buf.name, parameters));
-		this._toolCallBuffers.delete(index);
-		this._completedToolCallIndices.add(index);
-	}
+            const isKimiK2 = this.isKimiK2ThinkingModel(this._currentModel!);
+            if (text && isKimiK2 && !this._kimiThinkingBufferSent) {
+                this._kimiThinkingBuffer += text;
+                if (this.shouldEmitKimiK2ThinkingBuffer(text)) {
+                    await this.flushKimiK2ThinkingBuffer(progress);
+                    emitted = true;
+                }
+            } else if (text) {
+                if (!this._currentThinkingId) this._currentThinkingId = this.generateThinkingId();
+                progress.report(new vscode.LanguageModelThinkingPart(text, this._currentThinkingId, metadata));
+                emitted = true;
+            }
+        }
+    } catch (e) {
+        console.warn("[AI-DBG] ⚠️  Failed to process thinking/reasoning_details:", e);
+    }
 
-	/**
-	 * Flush all buffered tool calls, optionally throwing if arguments are not valid JSON.
-	 * @param progress Progress reporter for parts.
-	 * @param throwOnInvalid If true, throw when a tool call has invalid JSON args.
-	 */
-	private async flushToolCallBuffers(
-		progress: Progress<LanguageModelResponsePart2>,
-		throwOnInvalid: boolean
-	): Promise<void> {
-		if (this._toolCallBuffers.size === 0) {
-			return;
-		}
-		for (const [idx, buf] of Array.from(this._toolCallBuffers.entries())) {
-			const parsed = tryParseJSONObject(buf.args);
-			if (!parsed.ok) {
-				if (throwOnInvalid) {
-					console.error("[OAI Compatible Model Provider] Invalid JSON for tool call", {
-						idx,
-						snippet: (buf.args || "").slice(0, 200),
-					});
-					throw new Error("Invalid JSON for tool call");
-				}
-				// When not throwing (e.g. on [DONE]), drop silently to reduce noise
-				continue;
-			}
-			const id = buf.id ?? `call_${Math.random().toString(36).slice(2, 10)}`;
-			const name = buf.name ?? "unknown_tool";
-			try {
-				const canonical = JSON.stringify(parsed.value);
-				this._emittedTextToolCallKeys.add(`${name}:${canonical}`);
-			} catch {
-				/* ignore */
-			}
-			progress.report(new vscode.LanguageModelToolCallPart(id, name, parsed.value));
-			this._toolCallBuffers.delete(idx);
-			this._completedToolCallIndices.add(idx);
-		}
-	}
+    /* ----------  2.  TEXT / XML THINK BLOCKS  --------------------- */
+   if (deltaObj?.content) {
+    let content = String(deltaObj.content);
 
-	/**
-	 * Process streamed text content for XML think blocks and emit thinking parts.
-	 * Returns whether any thinking content was emitted.
-	 */
-	private processXmlThinkBlocks(
-		input: string,
-		progress: Progress<LanguageModelResponsePart2>
-	): { emittedAny: boolean } {
-		// If we've already attempted detection and found no THINK_START, skip processing
-		if (this._xmlThinkDetectionAttempted && !this._xmlThinkActive) {
-			return { emittedAny: false };
-		}
+    // -----  STRIP <thinking>...</thinking>  -----
+	content = this.stripToolTokens(content);
+    content = content.replace(/<thinking>[\s\S]*?<\/thinking>/gi, "");
 
-		const THINK_START = "<think>";
-		const THINK_END = "</think>";
+    // -----  NOW SAFE TO CHECK / EMIT  -----
+    this.updateThinkingContext(content);
 
-		let data = input;
-		let emittedAny = false;
+    if (content.includes("<|tool_call_begin|>")) {
+        console.log("[AI-DBG] 📝 TEXT chunk contains tool token – suppressing tools");
+        const res = this.processTextContent(content, progress);
+        if (res.emittedText) this._hasEmittedAssistantText = true;
+        if (res.emittedAny) emitted = true;
+        return true;
+    }
 
-		while (data.length > 0) {
-			if (!this._xmlThinkActive) {
-				// Look for think start tag
-				const startIdx = data.indexOf(THINK_START);
-				if (startIdx === -1) {
-					// No think start found, mark detection as attempted and skip future processing
-					this._xmlThinkDetectionAttempted = true;
-					data = "";
-					break;
-				}
+    const xmlRes = this.processXmlThinkBlocks(content, progress);
+    if (xmlRes.emittedAny) {
+        emitted = true;
+    } else {
+        const hasVisibleContent = content.trim().length > 0;
+        if (hasVisibleContent && this._currentThinkingId) {
+            try { progress.report(new vscode.LanguageModelThinkingPart("", this._currentThinkingId)); }
+            catch { /* ignore */ } finally { this._currentThinkingId = null; }
+        }
+        const res = this.processTextContent(content, progress);
+        if (res.emittedText) this._hasEmittedAssistantText = true;
+        if (res.emittedAny) emitted = true;
+    }
+    if (content.includes("</think>")) return true;
+}
 
-				// Found think start tag
-				this._xmlThinkActive = true;
-				// Generate a new thinking ID for this XML think block
-				this._currentThinkingId = this.generateThinkingId();
+    /* ----------  3.  TOOL CALLS  (INSTRUMENTED)  ---------------- */
+    if (!this._suppressToolCallsForRequest && !suppressToolCalls && deltaObj?.tool_calls) {
+        const toolCalls = deltaObj.tool_calls as Array<Record<string, unknown>>;
+        const isKimiK2 = this.isKimiK2ThinkingModel(this._currentModel!);
 
-				// Skip the start tag and continue processing
-				data = data.slice(startIdx + THINK_START.length);
-				continue;
-			}
+        if (!isKimiK2 && (this._xmlThinkActive || this._currentThinkingId || this._isInThinkingContext)) {
+            this._promotedToolCallsFromThink = true;
+        }
+        if (!this._emittedBeginToolCallsHint && this._hasEmittedAssistantText && toolCalls.length > 0) {
+            progress.report(new vscode.LanguageModelTextPart(" "));
+            this._emittedBeginToolCallsHint = true;
+        }
 
-			// We are inside a think block, look for end tag
-			const endIdx = data.indexOf(THINK_END);
-			if (endIdx === -1) {
-				// No end tag found, emit current chunk content as thinking part
-				const thinkContent = data.trim();
-				if (thinkContent) {
-					progress.report(new vscode.LanguageModelThinkingPart(thinkContent, this._currentThinkingId || undefined));
-					emittedAny = true;
-				}
-				data = "";
-				break;
-			}
+        for (const tc of toolCalls) {
+            const idx = (tc.index as number) ?? 0;
+            if (this._completedToolCallIndices.has(idx)) continue;
 
-			// Found end tag, emit final thinking part
-			const thinkContent = data.slice(0, endIdx);
-			if (thinkContent) {
-				progress.report(new vscode.LanguageModelThinkingPart(thinkContent, this._currentThinkingId || undefined));
-				emittedAny = true;
-			}
+            const buf = this._toolCallBuffers.get(idx) ?? { args: "" };
+            if (tc.id && typeof tc.id === "string") buf.id = tc.id as string;
+            const func = tc.function as Record<string, unknown> | undefined;
+            if (func?.name && typeof func.name === "string") buf.name = func.name as string;
+            if (typeof func?.arguments === "string") buf.args += func.arguments as string;
+            this._toolCallBuffers.set(idx, buf);
 
-			// Reset state and continue with remaining data
-			this._xmlThinkActive = false;
-			this._currentThinkingId = null;
-			data = data.slice(endIdx + THINK_END.length);
-		}
+            console.log(`[AI-DBG] 🔧 TOOL-CALL #${idx} name=${buf.name ?? "?"}, argsLen=${buf.args.length}`);
+            await this.tryEmitBufferedToolCall(idx, progress);
+        }
+    }
 
-		return { emittedAny };
-	}
+    /* ----------  4.  FINISH  -------------------------------------- */
+    const finish = (choice.finish_reason as string | undefined);
+    if (finish === "tool_calls" || finish === "stop") {
+        console.log(`[AI-DBG] 🏁 finish_reason=${finish} – flushing tool buffers`);
+        await this.flushToolCallBuffers(progress, true);
+    }
+
+    /* ----------  5.  EMPTY-DELTA KILL-SWITCH  --------------------- */
+    if (!emitted) {
+        this._emptyDeltaCount++;
+        if (this._emptyDeltaCount >= this.MAX_EMPTY_DELTA) {
+            console.log("[AI-DBG] 💀 Too many empty deltas – forcing stream end");
+            return true; // kills stream
+        }
+    } else {
+        this._emptyDeltaCount = 0;
+    }
+
+    return emitted;
+}
+    /* ------------------------------------------------------------------ */
+    /*  SMALL  HELPERS                                                    */
+    /* ------------------------------------------------------------------ */
+    private generateThinkingId(): string {
+        return `thinking_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    private processTextContent(
+    input: string,
+    progress: Progress<LanguageModelResponsePart2>
+): { emittedText: boolean; emittedAny: boolean } {
+    let textToEmit = input;
+
+    // Strip any accidental tool tokens if suppression active
+    if (this._suppressToolCallsForRequest) {
+        textToEmit = textToEmit
+            .replace(/<\|tool_call_[^|]*\|>/gi, '')
+            .replace(/^:/gm, ''); // remove leading colons
+    }
+
+    if (textToEmit && textToEmit.length > 0) {
+        progress.report(new vscode.LanguageModelTextPart(textToEmit));
+        this._mainResponseText += textToEmit;
+        return { emittedText: true, emittedAny: true };
+    }
+    return { emittedText: false, emittedAny: false };
+}
+
+    private async flushToolCallBuffers(
+        progress: Progress<LanguageModelResponsePart2>,
+        throwOnInvalid: boolean
+    ): Promise<void> {
+        if (this._toolCallBuffers.size === 0) return;
+        for (const [idx, buf] of Array.from(this._toolCallBuffers.entries())) {
+            const parsed = tryParseJSONObject(buf.args);
+            if (!parsed.ok) {
+                if (throwOnInvalid) throw new Error("Invalid JSON for tool call");
+                continue;
+            }
+            const id = buf.id ?? `call_${Math.random().toString(36).slice(2, 10)}`;
+            const name = buf.name ?? "unknown_tool";
+            try { this._emittedTextToolCallKeys.add(`${name}:${JSON.stringify(parsed.value)}`); } catch {}
+            await this.emitToolCallWithResolvedPaths(id, name, parsed.value, progress);
+            this._toolCallBuffers.delete(idx);
+            this._completedToolCallIndices.add(idx);
+        }
+    }
+
+    private async tryEmitBufferedToolCall(index: number, progress: Progress<LanguageModelResponsePart2>): Promise<void> {
+        const buf = this._toolCallBuffers.get(index);
+        if (!buf || !buf.name) return;
+        const parsed = tryParseJSONObject(buf.args);
+        if (!parsed.ok) return;
+        const id = buf.id ?? `call_${Math.random().toString(36).slice(2, 10)}`;
+        try { this._emittedTextToolCallKeys.add(`${buf.name}:${JSON.stringify(parsed.value)}`); } catch {}
+        await this.emitToolCallWithResolvedPaths(id, buf.name, parsed.value, progress);
+        this._toolCallBuffers.delete(index);
+        this._completedToolCallIndices.add(index);
+    }
+
+
+
+private async emitToolCallWithResolvedPaths(
+    id: string,
+    name: string,
+    parameters: Record<string, unknown>,
+    progress: Progress<LanguageModelResponsePart2>
+): Promise<void> {
+    // 🔍  TELEMETRY: print exactly what the model sent
+    console.log('[AI-DBG] raw tool-call parameters:', JSON.stringify(parameters, null, 2));
+
+    const params = { ...parameters };
+    const fileTools = new Set([
+        'list_dir',
+        'read_file',
+        'create_file',
+        'write_file',
+        'delete_file',
+        'create_directory',
+		'run_in_terminal'
+    ]);
+
+    if (!fileTools.has(name)) {
+        progress.report(new vscode.LanguageModelToolCallPart(id, name, params));
+        return;
+    }
+
+    const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+    if (!workspaceFolder) throw new Error('No workspace folder open');
+
+    // accept path / filePath / dirPath
+    let rawPath = (params.path ?? params.filePath ?? params.dirPath) as string | undefined;
+    if (!rawPath) throw new Error(`Tool "${name}" requires a path parameter`);
+
+    // 🔧  Auto-fix the recurring hallucination  ":\..."  by prepending real root
+    if (rawPath.match(/^:\\(.*)/)) {
+        rawPath = path.join(workspaceFolder.uri.fsPath, RegExp.$1);
+        console.log(`[AI-DBG] 🛠️  Auto-fixed path -> "${rawPath}"`);
+
+    }
+
+	// If it's a terminal command, grab the string
+let rawCommand = (params.command ?? '') as string;
+if (name === 'run_in_terminal' && rawCommand.match(/^:\\(.*)/)) {
+    rawCommand = path.join(workspaceFolder.uri.fsPath, RegExp.$1);
+    console.log(`[AI-DBG] 🛠️  Auto-fixed terminal command -> "${rawCommand}"`);
+    params.command = rawCommand;
+}
+
+    // ✅  Normalise to absolute
+    let fsPath: string;
+    if (rawPath.startsWith('file://')) {
+        fsPath = vscode.Uri.parse(rawPath).fsPath;
+    } else if (path.isAbsolute(rawPath)) {
+        fsPath = rawPath;
+    } else {
+        fsPath = path.resolve(workspaceFolder.uri.fsPath, rawPath);
+    }
+
+    // ✅  Sandbox: stay inside workspace
+    const wsRoot = path.normalize(workspaceFolder.uri.fsPath);
+    const normalized = path.normalize(fsPath);
+    if (!normalized.startsWith(wsRoot)) {
+        throw new Error(`Path "${normalized}" is outside the workspace.`);
+    }
+
+    // ✅  Write resolved path back
+    if (params.path) params.path = fsPath;
+    if (params.filePath) params.filePath = fsPath;
+    if (params.dirPath) params.dirPath = fsPath;
+
+    progress.report(new vscode.LanguageModelToolCallPart(id, name, params));
+}
+
+    private async flushKimiK2ThinkingBuffer(progress: Progress<LanguageModelResponsePart2>): Promise<void> {
+        if (!this._kimiThinkingBuffer || this._kimiThinkingBufferSent) return;
+        if (!this._currentThinkingId) this._currentThinkingId = this.generateThinkingId();
+        if (this._kimiThinkingBuffer.trim().length > 0) {
+            progress.report(new vscode.LanguageModelThinkingPart(this._kimiThinkingBuffer, this._currentThinkingId));
+        }
+        this._kimiThinkingBufferSent = true;
+        this._kimiThinkingBuffer = "";
+        this._currentThinkingId = null;
+    }
+
+    private shouldEmitKimiK2ThinkingBuffer(currentChunk: string): boolean {
+        const bufferLength = this._kimiThinkingBuffer.length + currentChunk.length;
+        if (bufferLength > 2000) return true;
+        const last = (this._kimiThinkingBuffer + currentChunk).slice(-10).toLowerCase();
+        if ([".", "!", "?"].some(p => last.includes(p))) return true;
+        const indicators = ["\n\n", "\n", "therefore", "however", "thus", "consequently", "accordingly", "furthermore", "moreover", "in conclusion"];
+        if (indicators.some(i => last.includes(i))) return true;
+        return bufferLength >= 500;
+    }
+
+    private isKimiK2ThinkingModel(model: LanguageModelChatInformation): boolean {
+        const id = model.id.toLowerCase();
+        return id.includes("kimi") && (id.includes("k2") || id.includes("thinking") || id.includes("kimi-k2-thinking"));
+    }
+
+    private async readKimiK2ThinkingPrompt(): Promise<string | undefined> {
+        try {
+            const uri = vscode.Uri.joinPath(vscode.Uri.file(this.extensionPath), "src", "prompt", "kimi-k2-thinking.txt");
+            return new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
+        } catch {
+            return undefined;
+        }
+    }
+
+    private updateThinkingContext(content: string): void {
+        this._recentContentBuffer += content;
+        if (this._recentContentBuffer.length > 2000) this._recentContentBuffer = this._recentContentBuffer.slice(-2000);
+        const lower = this._recentContentBuffer.toLowerCase();
+        this._isInThinkingContext =
+            this._xmlThinkActive ||
+            this._currentThinkingId !== null ||
+            /\b(?:think|reason|analyz|consider|plan|strategiz)(?:ing)?\b/.test(lower);
+    }
+
+    private processXmlThinkBlocks(
+        input: string,
+        progress: Progress<LanguageModelResponsePart2>
+    ): { emittedAny: boolean } {
+        const THINK_START = "<think>";
+        const THINK_END = "</think>";
+        let data = input;
+        let emittedAny = false;
+        while (data.length) {
+            if (!this._xmlThinkActive) {
+                const start = data.indexOf(THINK_START);
+                if (start === -1) { this._xmlThinkDetectionAttempted = true; break; }
+                this._xmlThinkActive = true;
+                this._currentThinkingId = this.generateThinkingId();
+                data = data.slice(start + THINK_START.length);
+                continue;
+            }
+            const end = data.indexOf(THINK_END);
+            if (end === -1) {
+                const think = data.trim();
+                if (think) progress.report(new vscode.LanguageModelThinkingPart(think, this._currentThinkingId || undefined));
+                emittedAny = true;
+                break;
+            }
+            const think = data.slice(0, end).trim();
+            if (think) {
+                progress.report(new vscode.LanguageModelThinkingPart(think, this._currentThinkingId || undefined));
+                emittedAny = true;
+            }
+            this._xmlThinkActive = false;
+            this._currentThinkingId = null;
+            data = data.slice(end + THINK_END.length);
+        }
+        return { emittedAny };
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  TOKEN  COUNT  &  MODEL  LISTING                                   */
+    /* ------------------------------------------------------------------ */
+    async provideLanguageModelChatInformation(
+        options: { silent: boolean },
+        _token: CancellationToken
+    ): Promise<LanguageModelChatInformation[]> {
+        return prepareLanguageModelChatInformation({ silent: options.silent ?? false }, _token, this.secrets, this.userAgent);
+    }
+
+    async provideTokenCount(
+        model: LanguageModelChatInformation,
+        text: string | LanguageModelChatRequestMessage,
+        _token: CancellationToken
+    ): Promise<number> {
+        return prepareTokenCount(model, text, _token);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  API-KEY  HELPERS                                                  */
+    /* ------------------------------------------------------------------ */
+    private async ensureApiKey(useGenericKey: boolean, provider?: string): Promise<string | undefined> {
+        if (provider) {
+            const key = `oaicopilot.apiKey.${provider.toLowerCase()}`;
+            let val = await this.secrets.get(key);
+            if (!val && !useGenericKey) {
+                val = await vscode.window.showInputBox({
+                    title: `OAI Compatible API Key for ${provider}`,
+                    prompt: `Enter your OAI Compatible API key for ${provider}`,
+                    ignoreFocusOut: true,
+                    password: true,
+                });
+                if (val?.trim()) { val = val.trim(); await this.secrets.store(key, val); }
+            }
+            if (val) return val;
+        }
+        let generic = await this.secrets.get("oaicopilot.apiKey");
+        if (!generic && useGenericKey) {
+            generic = await vscode.window.showInputBox({
+                title: "OAI Compatible API Key",
+                prompt: "Enter your OAI Compatible API key",
+                ignoreFocusOut: true,
+                password: true,
+            });
+            if (generic?.trim()) { generic = generic.trim(); await this.secrets.store("oaicopilot.apiKey", generic); }
+        }
+        return generic;
+    }
 }
